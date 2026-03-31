@@ -1,6 +1,6 @@
 # Subtitle Translator Skill
 
-**版本: v1.0.1**
+**版本: v1.0.2**
 
 ## 概述
 
@@ -55,6 +55,14 @@ node translate.js "merged_video.txt"
 `sk-cp-z2IHfo1wFCK7NjqnaKd5KobLTERFDqQ7_2s5xeeO91lBaqnFF_GgbvJ3qApmmBz_KEywvT_LYB1lTKBQ641oas7a_suqdE1xM85oECrk-M0b3gsKb7Hr5tM`
 
 ## 版本历史
+
+### v1.0.2
+- 翻译更简短、口语化
+- 适合配音/字幕时间限制
+- 使用自然的 spoken English
+
+### v1.0.1
+- 修复输出格式：保留方括号 `[00:00:00.010] --> [00:00:02.210]`
 
 ### v1.0.0
 - 初始版本

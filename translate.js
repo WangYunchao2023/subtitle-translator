@@ -169,14 +169,16 @@ async function main() {
     }
     console.log(`To translate: ${toTranslate.length} lines\n`);
     
-    const systemPrompt = `You are a professional subtitle translator.
+    const systemPrompt = `You are a professional subtitle translator for spoken dialogue/dubbing.
 
 RULES:
-1. Translate Chinese subtitles to English - ONLY the translation, nothing else
+1. Translate Chinese to English - ONLY the translation, nothing else
 2. NEVER output Chinese characters (汪精卫→Wang Jingwei, etc.)
-3. Keep translations concise - must fit within the subtitle time window
-4. Use natural, fluent English suitable for spoken narration
-5. Maintain consistent style throughout`;
+3. Keep translations SHORT and CONCISE - must fit within the subtitle time window
+4. Use COLLOQUIAL, NATURAL spoken English - like casual conversation
+5. Prefer SHORT sentences and phrases over long complex ones
+6. Omit unnecessary words - if it can be said in 3 words, don't use 8
+7. Time is limited - every second counts in subtitles`;
 
     // 每批处理行数
     const BATCH_SIZE = 30;
