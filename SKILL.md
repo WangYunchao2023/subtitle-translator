@@ -1,6 +1,6 @@
 # Subtitle Translator Skill
 
-**版本: v1.0.0**
+**版本: v1.0.1**
 
 ## 概述
 
