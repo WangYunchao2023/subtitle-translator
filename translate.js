@@ -86,7 +86,7 @@ function parseFile(filepath) {
             const start = parseTime(m[1]);
             const end = parseTime(m[2]);
             return {
-                ts: `${m[1]} --> ${m[2]}`,
+                ts: `[${m[1]}] --> [${m[2]}]`,  // 保留原始方括号格式
                 start,
                 end,
                 duration: end - start,
