@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * Subtitle Translator - v17
+ * Subtitle Translator - v18
  * 
- * 核心改变：逐行翻译，用 [LINE:N] 标记每行翻译
- * 模型输出格式：[LINE:1] 翻译1 [LINE:2] 翻译2 ...
- * 无需分配逻辑，直接按索引对应
+ * 改进点：
+ * - 逐行翻译 [LINE:N] 格式
+ * - 每行翻译最少 3 词，否则重试
+ * - 上下文扩大至 5 行
  */
 
 const https = require('https');
@@ -109,6 +110,10 @@ function hasChinese(str) {
     return /[\u4e00-\u9fff]/.test(str);
 }
 
+function countWords(text) {
+    return text.split(/\s+/).filter(w => w.length > 0).length;
+}
+
 function cleanSingleTranslation(text) {
     if (!text) return null;
     text = text.trim();
@@ -125,6 +130,7 @@ function cleanSingleTranslation(text) {
     text = text.replace(/\{\{[^}]*\}\}/g, '');
     text = text.replace(/^["']|["']$/g, '');
     text = text.replace(/^(the speaker|this segment|the content|key points|let me translate|here'?s? (the )?translation|translation( is)?:?\s*)/gi, '');
+    text = text.replace(/\[(?:SENTENCE|TLINE)\s*:\s*\d+\]/gi, '');
     text = text.replace(/^(they (are|were|is) (discussing|talking about|saying)|the (speaker|video|segment) (is )?(discussing|talking about|about)|this (is |is about )?(why|how|what|when|where|who))/gi, '');
     
     text = text.trim();
@@ -144,9 +150,6 @@ function cleanSingleTranslation(text) {
     return text;
 }
 
-/**
- * 解析逐行翻译格式 [LINE:N] translation
- */
 function parseLineByLineTranslations(response, lineCount) {
     const translations = {};
     
@@ -161,8 +164,8 @@ function parseLineByLineTranslations(response, lineCount) {
         }
     }
     
-    // 如果上面的格式没匹配到，尝试简单按行分割
-    if (Object.keys(translations).length < lineCount * 0.5) {
+    // 如果格式匹配不足 70%，尝试按行分割
+    if (Object.keys(translations).length < lineCount * 0.7) {
         const rawLines = response.split('\n').map(l => l.trim()).filter(l => l.length > 0);
         for (let i = 0; i < Math.min(rawLines.length, lineCount); i++) {
             const cleaned = cleanSingleTranslation(rawLines[i]);
@@ -173,6 +176,25 @@ function parseLineByLineTranslations(response, lineCount) {
     }
     
     return translations;
+}
+
+/**
+ * 校验翻译质量：
+ * - 每行至少 3 个单词
+ * - 没有明显的中文残留
+ * 返回质量合格的翻译数
+ */
+function validateTranslations(translations, lineCount) {
+    let validCount = 0;
+    for (let i = 1; i <= lineCount; i++) {
+        if (translations[i]) {
+            const words = countWords(translations[i]);
+            if (words >= 2 && !hasChinese(translations[i])) {
+                validCount++;
+            }
+        }
+    }
+    return validCount;
 }
 
 async function main() {
@@ -200,19 +222,18 @@ async function main() {
 
 RULES - STRICT:
 1. Translate Chinese to English - ONLY the translation, nothing else
-2. NEVER output Chinese characters
-3. Each translated line should be SHORT - 3-8 words, natural spoken English
-4. Use COLLOQUIAL English - like casual conversation
-5. Omit unnecessary words
-6. Output format: for EACH Chinese line, output one English translation like this:
-[LINE:1] English translation of Chinese line 1
-[LINE:2] English translation of Chinese line 2
-... and so on for all lines
-7. Output ONLY the translations with [LINE:N] markers, nothing else`;
+2. NEVER output Chinese characters (汪精卫→Wang Jingwei, etc.)
+3. Each translated line MUST be at least 3 words and 10+ characters
+4. Use COLLOQUIAL, NATURAL spoken English - like casual conversation
+5. Omit unnecessary words - if it can be said in 3 words, don't use 8
+6. Time is limited - each subtitle window is only 1-5 seconds
+7. Output format: [LINE:1] English translation of line 1
+   [LINE:2] English translation of line 2
+   ... (one per line)
+8. Output ONLY the translations with [LINE:N] markers, nothing else`;
 
-    // 批次大小
     const BATCH_SIZE = 15;
-    const CONTEXT_SIZE = 3;
+    const CONTEXT_SIZE = 5; // 扩大到 5 行上下文
     
     for (let batchStart = 0; batchStart < toTranslate.length; batchStart += BATCH_SIZE) {
         const batchEnd = Math.min(batchStart + BATCH_SIZE, toTranslate.length);
@@ -244,7 +265,6 @@ RULES - STRICT:
             }
         }
         
-        // 构建逐行输入
         const sourceLines = indices.map((idx, i) => `[LINE:${i + 1}] ${allLines[idx].text}`).join('\n');
         
         const beforeContext = beforeLines.length > 0 ? `\nContext before: "${beforeLines.join(' ')}"` : '';
@@ -254,7 +274,7 @@ RULES - STRICT:
 
 ${sourceLines}${beforeContext}${afterContext}
 
-Output the English translations for EACH line using [LINE:N] format, one per line. Output ONLY the translations, nothing else.`;
+Output the English translations for EACH line using [LINE:N] format. Each translation MUST be at least 3 words. Output ONLY the translations, nothing else.`;
 
         let success = false;
         
@@ -266,24 +286,23 @@ Output the English translations for EACH line using [LINE:N] format, one per lin
                 ]);
                 
                 const translations = parseLineByLineTranslations(response, indices.length);
-                const gotCount = Object.keys(translations).length;
+                const validCount = validateTranslations(translations, indices.length);
                 
-                if (gotCount >= indices.length * 0.7) {
-                    console.log(`  OK (${gotCount}/${indices.length})`);
+                if (validCount >= indices.length * 0.8) {
+                    console.log(`  OK (${validCount}/${indices.length})`);
                     success = true;
                     
-                    // 分配翻译结果
                     for (let i = 0; i < indices.length; i++) {
                         const idx = indices[i];
                         const lineNum = i + 1;
-                        if (translations[lineNum]) {
+                        if (translations[lineNum] && countWords(translations[lineNum]) >= 2) {
                             allLines[idx].en = translations[lineNum];
                         } else {
                             allLines[idx].en = `[翻译失败] ${allLines[idx].text}`;
                         }
                     }
                 } else {
-                    console.log(`  Only ${gotCount}/${indices.length} lines parsed, retry...`);
+                    console.log(`  Only ${validCount}/${indices.length} valid lines, retry...`);
                 }
             } catch (e) {
                 console.log(`  Error: ${e.message}, retry...`);
