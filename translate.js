@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
- * Subtitle Translator - v10
+ * Subtitle Translator - v11
  * 
  * 整段翻译 + 时间占比分配:
  * 1. 每次取15行，前后各扩3行上下文（仅用于理解，不参与分配）
  * 2. 整段翻译15行内容
  * 3. 按原行时长比例分配翻译结果
+ * 4. 翻译后校验朗读时长，超时则标记
  */
 
 const https = require('https');
@@ -110,6 +111,18 @@ function hasChinese(str) {
     return /[\u4e00-\u9fff]/.test(str);
 }
 
+function countWords(text) {
+    return text.split(/\s+/).filter(w => w.length > 0).length;
+}
+
+/**
+ * 估算朗读时间（秒）
+ * 按每词 0.4 秒计算（字幕标准语速，约 150 词/分钟）
+ */
+function estimateReadingTime(text) {
+    return countWords(text) * 0.4;
+}
+
 function cleanTranslation(text) {
     if (!text) return null;
     text = text.trim();
@@ -179,7 +192,6 @@ function distributeTranslation(lines, fullTranslation) {
     
     for (let i = 0; i < lines.length; i++) {
         const budget = lineCharBudgets[i];
-        const remaining = totalChars - charPos;
         
         if (i === lines.length - 1) {
             // 最后一行，拿完所有剩余
@@ -213,6 +225,24 @@ function distributeTranslation(lines, fullTranslation) {
     }
 }
 
+/**
+ * 校验每行翻译的朗读时长，超过原始 duration × 1.2 则标记
+ * 返回超时的行数
+ */
+function validateDurations(lines) {
+    let overflowCount = 0;
+    for (const line of lines) {
+        if (line.isSilence) continue;
+        const estTime = estimateReadingTime(line.en);
+        const maxAllowed = line.duration * 1.2; // 20% margin
+        if (estTime > maxAllowed) {
+            line.en += ' [⚠️]'; // 简单标记，不做截断
+            overflowCount++;
+        }
+    }
+    return overflowCount;
+}
+
 async function main() {
     const inputFile = process.argv[2];
     if (!inputFile) {
@@ -237,20 +267,22 @@ async function main() {
     
     const systemPrompt = `You are a professional subtitle translator for spoken dialogue/dubbing.
 
-RULES:
+RULES - STRICT:
 1. Translate Chinese to English - ONLY the translation, nothing else
 2. NEVER output Chinese characters (汪精卫→Wang Jingwei, etc.)
-3. Keep translations SHORT and CONCISE - must fit within the subtitle time window
+3. Keep each translated sentence SHORT - 3-8 words max per sentence
 4. Use COLLOQUIAL, NATURAL spoken English - like casual conversation
-5. Prefer SHORT sentences and phrases over long complex ones
-6. Omit unnecessary words - if it can be said in 3 words, don't use 8
-7. Time is limited - every second counts in subtitles
-8. Output ONLY the English translation, no explanations, no markers`;
+5. Omit unnecessary words - if it can be said in 3 words, don't use 8
+6. Time is limited - each subtitle window is only 1-5 seconds
+7. Do NOT expand or elaborate - translate what is said, nothing more
+8. Output ONLY the English translation, no explanations, no markers, no analysis`;
 
-    // 每批处理行数
-    const BATCH_SIZE = 30;
+    // 每批处理行数：15行（减少模型负担，保持简洁）
+    const BATCH_SIZE = 15;
     // 上下文行数
     const CONTEXT_SIZE = 3;
+    
+    let totalOverflow = 0;
     
     for (let batchStart = 0; batchStart < toTranslate.length; batchStart += BATCH_SIZE) {
         const batchEnd = Math.min(batchStart + BATCH_SIZE, toTranslate.length);
@@ -283,7 +315,7 @@ RULES:
             }
         }
         
-        // 构建翻译原文（只翻译这15行）
+        // 构建翻译原文（只翻译这 BATCH_SIZE 行）
         const sourceText = indices.map(idx => allLines[idx].text).join(' ');
         
         const beforeContext = beforeLines.length > 0 ? `Context before: "${beforeLines.join(' ')}"` : '';
@@ -296,7 +328,7 @@ ${sourceText}
 ${beforeContext}
 ${afterContext}
 
-Output ONLY the English translation of the main segment above, nothing else.`;
+Output ONLY the English translation, nothing else.`;
 
         let success = false;
         let translation = '';
@@ -328,6 +360,11 @@ Output ONLY the English translation of the main segment above, nothing else.`;
         if (success && translation) {
             const batchLines = indices.map(idx => allLines[idx]);
             distributeTranslation(batchLines, translation);
+            const overflow = validateDurations(batchLines);
+            if (overflow > 0) {
+                console.log(`  ⚠️ ${overflow} lines exceed duration`);
+                totalOverflow += overflow;
+            }
         } else {
             console.log(`  FAILED - using placeholder`);
             for (const idx of indices) {
@@ -343,6 +380,7 @@ Output ONLY the English translation of the main segment above, nothing else.`;
     const failed = allLines.filter(l => l.en.includes('[翻译失败]')).length;
     console.log(`\nDone! ${path.join(dir, 'merged_video_en.txt')}`);
     if (failed > 0) console.log(`Warning: ${failed} lines failed`);
+    if (totalOverflow > 0) console.log(`Warning: ${totalOverflow} lines exceed duration limit (marked with ⚠️)`);
 }
 
 main().catch(console.error);
