@@ -1,12 +1,8 @@
 #!/usr/bin/env node
 /**
- * Subtitle Translator - v11
+ * Subtitle Translator - v15
  * 
- * 整段翻译 + 时间占比分配:
- * 1. 每次取15行，前后各扩3行上下文（仅用于理解，不参与分配）
- * 2. 整段翻译15行内容
- * 3. 按原行时长比例分配翻译结果
- * 4. 翻译后校验朗读时长，超时则标记
+ * 核心改进：当句子不够时，按单词分配剩余行（不再复制整句）
  */
 
 const https = require('https');
@@ -24,7 +20,7 @@ function callMinimax(messages, retryCount = 0) {
         const body = JSON.stringify({
             model: 'MiniMax-M2.7',
             messages: messages,
-            temperature: 0.01,
+            temperature: 0.3,
             stream: false
         });
 
@@ -111,18 +107,6 @@ function hasChinese(str) {
     return /[\u4e00-\u9fff]/.test(str);
 }
 
-function countWords(text) {
-    return text.split(/\s+/).filter(w => w.length > 0).length;
-}
-
-/**
- * 估算朗读时间（秒）
- * 按每词 0.4 秒计算（字幕标准语速，约 150 词/分钟）
- */
-function estimateReadingTime(text) {
-    return countWords(text) * 0.4;
-}
-
 function cleanTranslation(text) {
     if (!text) return null;
     text = text.trim();
@@ -133,22 +117,19 @@ function cleanTranslation(text) {
     text = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
     text = text.replace(/<think>[\s\S]*?<\/thinking>/gi, '');
     
-    // 移除解释性/分析性内容
+    // 移除解释性内容
     text = text.replace(/\s*[-–—]\s*["']?(This|This is|This seems|It seems|which means|translate|unclear).*$/gi, '');
     text = text.replace(/\s*\([^)]*(?:translate|unclear|incomplete)[^)]*\)/gi, '');
     text = text.replace(/\{\{[^}]*\}\}/g, '');
     text = text.replace(/^["']|["']$/g, '');
     
-    // 移除 "The speaker is discussing..."、"Key points"、"Let me translate" 等分析文字
+    // 移除分析性开头
     text = text.replace(/^(the speaker|this segment|the content|key points|let me translate|here'?s? (the )?translation|translation( is)?:?\s*)/gi, '');
     text = text.replace(/\[(?:SENTENCE|TLINE)\s*:\s*\d+\]/gi, '');
-    
-    // 移除以分析性句子开头的行
     text = text.replace(/^(they (are|were|is) (discussing|talking about|saying)|the (speaker|video|segment) (is )?(discussing|talking about|about)|this (is |is about )?(why|how|what|when|where|who))/gi, '');
     
     text = text.trim();
     
-    // 如果剩余全是中文或太短，判定无效
     if (hasChinese(text)) {
         const engPart = text.replace(/[\u4e00-\u9fff].*$/, '').trim();
         return engPart.length > 3 ? engPart : null;
@@ -156,7 +137,6 @@ function cleanTranslation(text) {
     
     if (text.length < 3) return null;
     
-    // 过滤掉以这些开头的分析性文本
     const lower = text.toLowerCase();
     if (/^(the user|let me|here is|sure,|okay,|timestamp|context|target|i'?ll (translate|give you)|here is? (the )?(translation|subtitle))/i.test(lower)) {
         return null;
@@ -166,81 +146,92 @@ function cleanTranslation(text) {
 }
 
 /**
- * 按时间比例分配翻译内容到各行
- * 每行的原始时间占比 × 翻译总字符数 = 该行应分配的字符数
- * 然后顺着单词断句
+ * 将翻译文本按句子结束符分割成句子数组
  */
-function distributeTranslation(lines, fullTranslation) {
+function splitIntoSentences(text) {
+    const sentences = [];
+    const regex = /[^.!?]*[.!?]+/g;
+    let match;
+    
+    while ((match = regex.exec(text)) !== null) {
+        const s = match[0].trim();
+        if (s.length > 0) sentences.push(s);
+    }
+    
+    // 处理剩余没有标点的部分
+    const remaining = text.replace(regex, '').trim();
+    if (remaining.length > 0) {
+        sentences.push(remaining);
+    }
+    
+    return sentences;
+}
+
+/**
+ * 按句子边界分配翻译到各行
+ * 
+ * 策略：
+ * - 句子数 >= 行数：每行一个完整句子（可能多一行）
+ * - 句子数 < 行数：
+ *   - 前 N 行每行一个完整句子（N = 句子数）
+ *   - 剩余行：取最后一个句子，按单词均分（不断单词）
+ */
+function distributeBySentences(lines, fullTranslation) {
     if (lines.length === 0) return;
     
-    const totalDuration = lines.reduce((sum, l) => sum + l.duration, 0);
-    if (totalDuration <= 0) {
+    const sentences = splitIntoSentences(fullTranslation);
+    
+    if (sentences.length === 0) {
         for (const line of lines) {
             line.en = fullTranslation;
         }
         return;
     }
     
-    const totalChars = fullTranslation.length;
-    
-    // 按时间占比计算每行应分配的字符数
-    const lineCharBudgets = lines.map(l => Math.round((l.duration / totalDuration) * totalChars));
-    
-    // 分配结果
-    let charPos = 0;
-    let translatedText = '';
-    
-    for (let i = 0; i < lines.length; i++) {
-        const budget = lineCharBudgets[i];
+    if (sentences.length >= lines.length) {
+        // 句子多，按顺序尽量填满每行
+        let sentIdx = 0;
+        for (let i = 0; i < lines.length; i++) {
+            lines[i].en = sentences[sentIdx++];
+        }
+    } else {
+        // 句子少：前 N 行每行一句，剩余行均分最后一个句子
+        let sentIdx = 0;
         
-        if (i === lines.length - 1) {
-            // 最后一行，拿完所有剩余
-            translatedText = fullTranslation.substring(charPos).trim();
-        } else {
-            // 在 budget 附近找最近的单词边界断句
-            const targetEnd = charPos + budget;
-            
-            // 向前找单词边界
-            let breakPos = targetEnd;
-            if (targetEnd < totalChars) {
-                while (breakPos > charPos && fullTranslation[breakPos] !== ' ' && fullTranslation[breakPos] !== '\n') {
-                    breakPos--;
-                }
-                // 如果找到空格/换行，再跳过
-                while (breakPos > charPos && (fullTranslation[breakPos] === ' ' || fullTranslation[breakPos] === '\n')) {
-                    breakPos--;
-                }
-            }
-            
-            // 保证至少有内容
-            if (breakPos <= charPos) {
-                breakPos = Math.min(targetEnd + 20, totalChars);
-            }
-            
-            translatedText = fullTranslation.substring(charPos, breakPos + 1).trim();
-            charPos = breakPos + 1;
+        // 先填满有完整句子的行
+        for (let i = 0; i < lines.length && sentIdx < sentences.length; i++) {
+            lines[i].en = sentences[sentIdx++];
         }
         
-        lines[i].en = translatedText;
-    }
-}
-
-/**
- * 校验每行翻译的朗读时长，超过原始 duration × 1.2 则标记
- * 返回超时的行数
- */
-function validateDurations(lines) {
-    let overflowCount = 0;
-    for (const line of lines) {
-        if (line.isSilence) continue;
-        const estTime = estimateReadingTime(line.en);
-        const maxAllowed = line.duration * 1.2; // 20% margin
-        if (estTime > maxAllowed) {
-            line.en += ' [⚠️]'; // 简单标记，不做截断
-            overflowCount++;
+        // 如果还有剩余行，用最后一个句子按单词分配
+        if (sentIdx < lines.length && sentences.length > 0) {
+            const lastSentence = sentences[sentences.length - 1];
+            const words = lastSentence.split(/\s+/).filter(w => w.length > 0);
+            
+            if (words.length > 0) {
+                // 计算剩余行数
+                const remainingLines = lines.length - sentIdx;
+                const wordsPerLine = Math.ceil(words.length / remainingLines);
+                
+                for (let i = sentIdx; i < lines.length; i++) {
+                    const start = (i - sentIdx) * wordsPerLine;
+                    const end = Math.min(start + wordsPerLine, words.length);
+                    if (start < words.length) {
+                        let chunk = words.slice(start, end).join(' ');
+                        // 补上标点
+                        if (!/[.!?]$/.test(chunk) && end === words.length) {
+                            // 找到原句末尾的标点
+                            const lastPunct = lastSentence.match(/[.!?]+$/);
+                            if (lastPunct) chunk += lastPunct[0];
+                        }
+                        lines[i].en = chunk;
+                    } else {
+                        lines[i].en = lines[i > 0 ? i - 1 : 0].en;
+                    }
+                }
+            }
         }
     }
-    return overflowCount;
 }
 
 async function main() {
@@ -256,7 +247,6 @@ async function main() {
     
     console.log(`Parsed: ${allLines.length} lines (${silenceCount} silence)`);
     
-    // 收集需要翻译的行索引（非静音）
     const toTranslate = [];
     for (let i = 0; i < allLines.length; i++) {
         if (!allLines[i].isSilence) {
@@ -269,20 +259,16 @@ async function main() {
 
 RULES - STRICT:
 1. Translate Chinese to English - ONLY the translation, nothing else
-2. NEVER output Chinese characters (汪精卫→Wang Jingwei, etc.)
+2. NEVER output Chinese characters
 3. Keep each translated sentence SHORT - 3-8 words max per sentence
-4. Use COLLOQUIAL, NATURAL spoken English - like casual conversation
+4. Use COLLOQUIAL, NATURAL spoken English
 5. Omit unnecessary words - if it can be said in 3 words, don't use 8
 6. Time is limited - each subtitle window is only 1-5 seconds
-7. Do NOT expand or elaborate - translate what is said, nothing more
-8. Output ONLY the English translation, no explanations, no markers, no analysis`;
+7. Do NOT expand or elaborate - translate only what is said
+8. Output ONLY the English translation, no explanations, no markers`;
 
-    // 每批处理行数：15行（减少模型负担，保持简洁）
     const BATCH_SIZE = 15;
-    // 上下文行数
     const CONTEXT_SIZE = 3;
-    
-    let totalOverflow = 0;
     
     for (let batchStart = 0; batchStart < toTranslate.length; batchStart += BATCH_SIZE) {
         const batchEnd = Math.min(batchStart + BATCH_SIZE, toTranslate.length);
@@ -292,7 +278,7 @@ RULES - STRICT:
         const endLine = indices[indices.length - 1] + 1;
         console.log(`[Batch ${Math.floor(batchStart / BATCH_SIZE) + 1}] Lines ${startLine}-${endLine} (${indices.length} lines)...`);
         
-        // 收集上下文（前 CONTEXT_SIZE 行和后 CONTEXT_SIZE 行）
+        // 收集上下文
         const firstIdx = indices[0];
         const lastIdx = indices[indices.length - 1];
         
@@ -315,9 +301,7 @@ RULES - STRICT:
             }
         }
         
-        // 构建翻译原文（只翻译这 BATCH_SIZE 行）
         const sourceText = indices.map(idx => allLines[idx].text).join(' ');
-        
         const beforeContext = beforeLines.length > 0 ? `Context before: "${beforeLines.join(' ')}"` : '';
         const afterContext = afterLines.length > 0 ? `Context after: "${afterLines.join(' ')}"` : '';
         
@@ -330,8 +314,8 @@ ${afterContext}
 
 Output ONLY the English translation, nothing else.`;
 
+        const batchLines = indices.map(idx => allLines[idx]);
         let success = false;
-        let translation = '';
         
         for (let attempt = 0; attempt < 4 && !success; attempt++) {
             try {
@@ -340,15 +324,14 @@ Output ONLY the English translation, nothing else.`;
                     { role: 'user', content: userPrompt }
                 ]);
                 
-                translation = cleanTranslation(response);
+                const translation = cleanTranslation(response);
                 
                 if (translation && translation.length > 0 && !hasChinese(translation)) {
+                    distributeBySentences(batchLines, translation);
                     success = true;
                     console.log(`  OK`);
                 } else {
                     console.log(`  Invalid response (${response.length} chars), retry...`);
-                    console.log(`  Raw: ${response.substring(0, 200).replace(/\n/g, ' ')}`);
-                    translation = null;
                 }
             } catch (e) {
                 console.log(`  Error: ${e.message}, retry...`);
@@ -357,16 +340,8 @@ Output ONLY the English translation, nothing else.`;
             if (!success) await sleep(2000 * (attempt + 1));
         }
         
-        if (success && translation) {
-            const batchLines = indices.map(idx => allLines[idx]);
-            distributeTranslation(batchLines, translation);
-            const overflow = validateDurations(batchLines);
-            if (overflow > 0) {
-                console.log(`  ⚠️ ${overflow} lines exceed duration`);
-                totalOverflow += overflow;
-            }
-        } else {
-            console.log(`  FAILED - using placeholder`);
+        if (!success) {
+            console.log(`  FAILED`);
             for (const idx of indices) {
                 allLines[idx].en = `[翻译失败] ${allLines[idx].text}`;
             }
@@ -380,7 +355,6 @@ Output ONLY the English translation, nothing else.`;
     const failed = allLines.filter(l => l.en.includes('[翻译失败]')).length;
     console.log(`\nDone! ${path.join(dir, 'merged_video_en.txt')}`);
     if (failed > 0) console.log(`Warning: ${failed} lines failed`);
-    if (totalOverflow > 0) console.log(`Warning: ${totalOverflow} lines exceed duration limit (marked with ⚠️)`);
 }
 
 main().catch(console.error);
