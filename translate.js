@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * Subtitle Translator Skill - v8
+ * Subtitle Translator - v10
  * 
- * 修复 v7 问题:
- * 1. 去掉 {{Previous context}} 标记（被模型当翻译输出）
- * 2. 改用更隐蔽的上下文传递方式
+ * 整段翻译 + 时间占比分配:
+ * 1. 每次取15行，前后各扩3行上下文（仅用于理解，不参与分配）
+ * 2. 整段翻译15行内容
+ * 3. 按原行时长比例分配翻译结果
  */
 
 const https = require('https');
@@ -86,7 +87,7 @@ function parseFile(filepath) {
             const start = parseTime(m[1]);
             const end = parseTime(m[2]);
             return {
-                ts: `[${m[1]}] --> [${m[2]}]`,  // 保留原始方括号格式
+                ts: `[${m[1]}] --> [${m[2]}]`,
                 start,
                 end,
                 duration: end - start,
@@ -113,38 +114,103 @@ function cleanTranslation(text) {
     if (!text) return null;
     text = text.trim();
     
-    // 移除解释性内容
-    text = text.replace(/\s*[-–—]\s*["']?(This|This is|This seems|It seems|which means).*$/i, '');
+    // 移除 <thinking> 标签和内容
+    text = text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '');
+    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
+    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
+    text = text.replace(/<think>[\s\S]*?<\/thinking>/gi, '');
+    
+    // 移除解释性/分析性内容
+    text = text.replace(/\s*[-–—]\s*["']?(This|This is|This seems|It seems|which means|translate|unclear).*$/gi, '');
     text = text.replace(/\s*\([^)]*(?:translate|unclear|incomplete)[^)]*\)/gi, '');
-    // 移除 {{...}} 标记
     text = text.replace(/\{\{[^}]*\}\}/g, '');
     text = text.replace(/^["']|["']$/g, '');
+    
+    // 移除 "The speaker is discussing..."、"Key points"、"Let me translate" 等分析文字
+    text = text.replace(/^(the speaker|this segment|the content|key points|let me translate|here'?s? (the )?translation|translation( is)?:?\s*)/gi, '');
+    text = text.replace(/\[(?:SENTENCE|TLINE)\s*:\s*\d+\]/gi, '');
+    
+    // 移除以分析性句子开头的行
+    text = text.replace(/^(they (are|were|is) (discussing|talking about|saying)|the (speaker|video|segment) (is )?(discussing|talking about|about)|this (is |is about )?(why|how|what|when|where|who))/gi, '');
+    
     text = text.trim();
     
+    // 如果剩余全是中文或太短，判定无效
     if (hasChinese(text)) {
         const engPart = text.replace(/[\u4e00-\u9fff].*$/, '').trim();
         return engPart.length > 3 ? engPart : null;
     }
     
     if (text.length < 3) return null;
-    if (/^(the user|let me|here is|sure,|okay,|timestamp|context|target)/i.test(text)) return null;
+    
+    // 过滤掉以这些开头的分析性文本
+    const lower = text.toLowerCase();
+    if (/^(the user|let me|here is|sure,|okay,|timestamp|context|target|i'?ll (translate|give you)|here is? (the )?(translation|subtitle))/i.test(lower)) {
+        return null;
+    }
     
     return text;
 }
 
-function parseTranslations(response) {
-    const translations = {};
-    // 匹配 [SENTENCE:N] translation 格式
-    const regex = /\[SENTENCE:(\d+)\]\s*(.+)/gi;
-    let match;
-    while ((match = regex.exec(response)) !== null) {
-        const idx = parseInt(match[1]);
-        const text = cleanTranslation(match[2]);
-        if (text && !translations[idx]) {
-            translations[idx] = text;
+/**
+ * 按时间比例分配翻译内容到各行
+ * 每行的原始时间占比 × 翻译总字符数 = 该行应分配的字符数
+ * 然后顺着单词断句
+ */
+function distributeTranslation(lines, fullTranslation) {
+    if (lines.length === 0) return;
+    
+    const totalDuration = lines.reduce((sum, l) => sum + l.duration, 0);
+    if (totalDuration <= 0) {
+        for (const line of lines) {
+            line.en = fullTranslation;
         }
+        return;
     }
-    return translations;
+    
+    const totalChars = fullTranslation.length;
+    
+    // 按时间占比计算每行应分配的字符数
+    const lineCharBudgets = lines.map(l => Math.round((l.duration / totalDuration) * totalChars));
+    
+    // 分配结果
+    let charPos = 0;
+    let translatedText = '';
+    
+    for (let i = 0; i < lines.length; i++) {
+        const budget = lineCharBudgets[i];
+        const remaining = totalChars - charPos;
+        
+        if (i === lines.length - 1) {
+            // 最后一行，拿完所有剩余
+            translatedText = fullTranslation.substring(charPos).trim();
+        } else {
+            // 在 budget 附近找最近的单词边界断句
+            const targetEnd = charPos + budget;
+            
+            // 向前找单词边界
+            let breakPos = targetEnd;
+            if (targetEnd < totalChars) {
+                while (breakPos > charPos && fullTranslation[breakPos] !== ' ' && fullTranslation[breakPos] !== '\n') {
+                    breakPos--;
+                }
+                // 如果找到空格/换行，再跳过
+                while (breakPos > charPos && (fullTranslation[breakPos] === ' ' || fullTranslation[breakPos] === '\n')) {
+                    breakPos--;
+                }
+            }
+            
+            // 保证至少有内容
+            if (breakPos <= charPos) {
+                breakPos = Math.min(targetEnd + 20, totalChars);
+            }
+            
+            translatedText = fullTranslation.substring(charPos, breakPos + 1).trim();
+            charPos = breakPos + 1;
+        }
+        
+        lines[i].en = translatedText;
+    }
 }
 
 async function main() {
@@ -178,12 +244,13 @@ RULES:
 4. Use COLLOQUIAL, NATURAL spoken English - like casual conversation
 5. Prefer SHORT sentences and phrases over long complex ones
 6. Omit unnecessary words - if it can be said in 3 words, don't use 8
-7. Time is limited - every second counts in subtitles`;
+7. Time is limited - every second counts in subtitles
+8. Output ONLY the English translation, no explanations, no markers`;
 
     // 每批处理行数
     const BATCH_SIZE = 30;
     // 上下文行数
-    const CONTEXT_SIZE = 2;
+    const CONTEXT_SIZE = 3;
     
     for (let batchStart = 0; batchStart < toTranslate.length; batchStart += BATCH_SIZE) {
         const batchEnd = Math.min(batchStart + BATCH_SIZE, toTranslate.length);
@@ -193,36 +260,46 @@ RULES:
         const endLine = indices[indices.length - 1] + 1;
         console.log(`[Batch ${Math.floor(batchStart / BATCH_SIZE) + 1}] Lines ${startLine}-${endLine} (${indices.length} lines)...`);
         
-        // 构建翻译请求 - 用 1-based 索引避免模型误用 LINE:0
-        const promptLines = indices.map((idx, i) => {
-            return `[SENTENCE:${i + 1}] ${allLines[idx].text}`;
-        });
-        
-        // 简单的前后各一句作为连贯性参考（不混入翻译内容）
+        // 收集上下文（前 CONTEXT_SIZE 行和后 CONTEXT_SIZE 行）
         const firstIdx = indices[0];
         const lastIdx = indices[indices.length - 1];
-        const beforeText = firstIdx > 0 && !allLines[firstIdx - 1].isSilence 
-            ? allLines[firstIdx - 1].text 
-            : '';
-        const afterText = lastIdx < allLines.length - 1 && !allLines[lastIdx + 1].isSilence
-            ? allLines[lastIdx + 1].text
-            : '';
         
-        const userPrompt = `Translate these Chinese subtitles to English:
+        let beforeLines = [];
+        let afterLines = [];
+        
+        for (let i = 1; i <= CONTEXT_SIZE; i++) {
+            const beforeIdx = firstIdx - i;
+            if (beforeIdx >= 0) {
+                if (allLines[beforeIdx].isSilence) break;
+                beforeLines.unshift(allLines[beforeIdx].text);
+            }
+        }
+        
+        for (let i = 1; i <= CONTEXT_SIZE; i++) {
+            const afterIdx = lastIdx + i;
+            if (afterIdx < allLines.length) {
+                if (allLines[afterIdx].isSilence) break;
+                afterLines.push(allLines[afterIdx].text);
+            }
+        }
+        
+        // 构建翻译原文（只翻译这15行）
+        const sourceText = indices.map(idx => allLines[idx].text).join(' ');
+        
+        const beforeContext = beforeLines.length > 0 ? `Context before: "${beforeLines.join(' ')}"` : '';
+        const afterContext = afterLines.length > 0 ? `Context after: "${afterLines.join(' ')}"` : '';
+        
+        const userPrompt = `Translate this Chinese subtitle segment to English:
 
-${promptLines.join('\n')}
+${sourceText}
 
-${beforeText ? `Context - the line before is: "${beforeText}"` : ''}
-${afterText ? `Context - the line after is: "${afterText}"` : ''}
+${beforeContext}
+${afterContext}
 
-IMPORTANT:
-- Output exactly ${indices.length} lines
-- Each line format: [SENTENCE:${indices.length > 1 ? '1' : '1'}-${indices.length}] English text
-- Output ONLY the English translations
-- Do NOT include any context notes in the output
-- Do NOT translate the context lines above`;
+Output ONLY the English translation of the main segment above, nothing else.`;
 
         let success = false;
+        let translation = '';
         
         for (let attempt = 0; attempt < 4 && !success; attempt++) {
             try {
@@ -231,25 +308,15 @@ IMPORTANT:
                     { role: 'user', content: userPrompt }
                 ]);
                 
-                const translations = parseTranslations(response);
-                const gotCount = Object.keys(translations).length;
+                translation = cleanTranslation(response);
                 
-                if (gotCount >= indices.length * 0.85) {
-                    console.log(`  OK (${gotCount}/${indices.length})`);
+                if (translation && translation.length > 0 && !hasChinese(translation)) {
                     success = true;
-                    
-                    // 分配翻译结果 - translations 使用 1-based SENTENCE 索引
-                    for (let i = 0; i < indices.length; i++) {
-                        const idx = indices[i];
-                        const sentenceNum = i + 1;  // 1-based
-                        if (translations[sentenceNum]) {
-                            allLines[idx].en = translations[sentenceNum];
-                        } else {
-                            allLines[idx].en = `[翻译失败] ${allLines[idx].text}`;
-                        }
-                    }
+                    console.log(`  OK`);
                 } else {
-                    console.log(`  Only ${gotCount}/${indices.length}, retry...`);
+                    console.log(`  Invalid response (${response.length} chars), retry...`);
+                    console.log(`  Raw: ${response.substring(0, 200).replace(/\n/g, ' ')}`);
+                    translation = null;
                 }
             } catch (e) {
                 console.log(`  Error: ${e.message}, retry...`);
@@ -258,12 +325,13 @@ IMPORTANT:
             if (!success) await sleep(2000 * (attempt + 1));
         }
         
-        if (!success) {
-            console.log(`  FAILED`);
+        if (success && translation) {
+            const batchLines = indices.map(idx => allLines[idx]);
+            distributeTranslation(batchLines, translation);
+        } else {
+            console.log(`  FAILED - using placeholder`);
             for (const idx of indices) {
-                if (!allLines[idx].en) {
-                    allLines[idx].en = `[翻译失败] ${allLines[idx].text}`;
-                }
+                allLines[idx].en = `[翻译失败] ${allLines[idx].text}`;
             }
         }
         
