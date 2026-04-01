@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
- * Subtitle Translator - v15
+ * Subtitle Translator - v17
  * 
- * 核心改进：当句子不够时，按单词分配剩余行（不再复制整句）
+ * 核心改变：逐行翻译，用 [LINE:N] 标记每行翻译
+ * 模型输出格式：[LINE:1] 翻译1 [LINE:2] 翻译2 ...
+ * 无需分配逻辑，直接按索引对应
  */
 
 const https = require('https');
@@ -107,11 +109,11 @@ function hasChinese(str) {
     return /[\u4e00-\u9fff]/.test(str);
 }
 
-function cleanTranslation(text) {
+function cleanSingleTranslation(text) {
     if (!text) return null;
     text = text.trim();
     
-    // 移除 <thinking> 标签和内容
+    // 移除 <thinking> 标签
     text = text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '');
     text = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
     text = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
@@ -122,20 +124,17 @@ function cleanTranslation(text) {
     text = text.replace(/\s*\([^)]*(?:translate|unclear|incomplete)[^)]*\)/gi, '');
     text = text.replace(/\{\{[^}]*\}\}/g, '');
     text = text.replace(/^["']|["']$/g, '');
-    
-    // 移除分析性开头
     text = text.replace(/^(the speaker|this segment|the content|key points|let me translate|here'?s? (the )?translation|translation( is)?:?\s*)/gi, '');
-    text = text.replace(/\[(?:SENTENCE|TLINE)\s*:\s*\d+\]/gi, '');
     text = text.replace(/^(they (are|were|is) (discussing|talking about|saying)|the (speaker|video|segment) (is )?(discussing|talking about|about)|this (is |is about )?(why|how|what|when|where|who))/gi, '');
     
     text = text.trim();
     
     if (hasChinese(text)) {
         const engPart = text.replace(/[\u4e00-\u9fff].*$/, '').trim();
-        return engPart.length > 3 ? engPart : null;
+        return engPart.length > 2 ? engPart : null;
     }
     
-    if (text.length < 3) return null;
+    if (text.length < 2) return null;
     
     const lower = text.toLowerCase();
     if (/^(the user|let me|here is|sure,|okay,|timestamp|context|target|i'?ll (translate|give you)|here is? (the )?(translation|subtitle))/i.test(lower)) {
@@ -146,92 +145,34 @@ function cleanTranslation(text) {
 }
 
 /**
- * 将翻译文本按句子结束符分割成句子数组
+ * 解析逐行翻译格式 [LINE:N] translation
  */
-function splitIntoSentences(text) {
-    const sentences = [];
-    const regex = /[^.!?]*[.!?]+/g;
+function parseLineByLineTranslations(response, lineCount) {
+    const translations = {};
+    
+    // 匹配 [LINE:N] translation 格式
+    const regex = /\[LINE:\s*(\d+)\]\s*(.+)/gi;
     let match;
-    
-    while ((match = regex.exec(text)) !== null) {
-        const s = match[0].trim();
-        if (s.length > 0) sentences.push(s);
+    while ((match = regex.exec(response)) !== null) {
+        const idx = parseInt(match[1]);
+        const text = cleanSingleTranslation(match[2]);
+        if (text && idx >= 1 && idx <= lineCount) {
+            translations[idx] = text;
+        }
     }
     
-    // 处理剩余没有标点的部分
-    const remaining = text.replace(regex, '').trim();
-    if (remaining.length > 0) {
-        sentences.push(remaining);
-    }
-    
-    return sentences;
-}
-
-/**
- * 按句子边界分配翻译到各行
- * 
- * 策略：
- * - 句子数 >= 行数：每行一个完整句子（可能多一行）
- * - 句子数 < 行数：
- *   - 前 N 行每行一个完整句子（N = 句子数）
- *   - 剩余行：取最后一个句子，按单词均分（不断单词）
- */
-function distributeBySentences(lines, fullTranslation) {
-    if (lines.length === 0) return;
-    
-    const sentences = splitIntoSentences(fullTranslation);
-    
-    if (sentences.length === 0) {
-        for (const line of lines) {
-            line.en = fullTranslation;
-        }
-        return;
-    }
-    
-    if (sentences.length >= lines.length) {
-        // 句子多，按顺序尽量填满每行
-        let sentIdx = 0;
-        for (let i = 0; i < lines.length; i++) {
-            lines[i].en = sentences[sentIdx++];
-        }
-    } else {
-        // 句子少：前 N 行每行一句，剩余行均分最后一个句子
-        let sentIdx = 0;
-        
-        // 先填满有完整句子的行
-        for (let i = 0; i < lines.length && sentIdx < sentences.length; i++) {
-            lines[i].en = sentences[sentIdx++];
-        }
-        
-        // 如果还有剩余行，用最后一个句子按单词分配
-        if (sentIdx < lines.length && sentences.length > 0) {
-            const lastSentence = sentences[sentences.length - 1];
-            const words = lastSentence.split(/\s+/).filter(w => w.length > 0);
-            
-            if (words.length > 0) {
-                // 计算剩余行数
-                const remainingLines = lines.length - sentIdx;
-                const wordsPerLine = Math.ceil(words.length / remainingLines);
-                
-                for (let i = sentIdx; i < lines.length; i++) {
-                    const start = (i - sentIdx) * wordsPerLine;
-                    const end = Math.min(start + wordsPerLine, words.length);
-                    if (start < words.length) {
-                        let chunk = words.slice(start, end).join(' ');
-                        // 补上标点
-                        if (!/[.!?]$/.test(chunk) && end === words.length) {
-                            // 找到原句末尾的标点
-                            const lastPunct = lastSentence.match(/[.!?]+$/);
-                            if (lastPunct) chunk += lastPunct[0];
-                        }
-                        lines[i].en = chunk;
-                    } else {
-                        lines[i].en = lines[i > 0 ? i - 1 : 0].en;
-                    }
-                }
+    // 如果上面的格式没匹配到，尝试简单按行分割
+    if (Object.keys(translations).length < lineCount * 0.5) {
+        const rawLines = response.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+        for (let i = 0; i < Math.min(rawLines.length, lineCount); i++) {
+            const cleaned = cleanSingleTranslation(rawLines[i]);
+            if (cleaned && !translations[i + 1]) {
+                translations[i + 1] = cleaned;
             }
         }
     }
+    
+    return translations;
 }
 
 async function main() {
@@ -260,13 +201,16 @@ async function main() {
 RULES - STRICT:
 1. Translate Chinese to English - ONLY the translation, nothing else
 2. NEVER output Chinese characters
-3. Keep each translated sentence SHORT - 3-8 words max per sentence
-4. Use COLLOQUIAL, NATURAL spoken English
-5. Omit unnecessary words - if it can be said in 3 words, don't use 8
-6. Time is limited - each subtitle window is only 1-5 seconds
-7. Do NOT expand or elaborate - translate only what is said
-8. Output ONLY the English translation, no explanations, no markers`;
+3. Each translated line should be SHORT - 3-8 words, natural spoken English
+4. Use COLLOQUIAL English - like casual conversation
+5. Omit unnecessary words
+6. Output format: for EACH Chinese line, output one English translation like this:
+[LINE:1] English translation of Chinese line 1
+[LINE:2] English translation of Chinese line 2
+... and so on for all lines
+7. Output ONLY the translations with [LINE:N] markers, nothing else`;
 
+    // 批次大小
     const BATCH_SIZE = 15;
     const CONTEXT_SIZE = 3;
     
@@ -278,7 +222,6 @@ RULES - STRICT:
         const endLine = indices[indices.length - 1] + 1;
         console.log(`[Batch ${Math.floor(batchStart / BATCH_SIZE) + 1}] Lines ${startLine}-${endLine} (${indices.length} lines)...`);
         
-        // 收集上下文
         const firstIdx = indices[0];
         const lastIdx = indices[indices.length - 1];
         
@@ -301,20 +244,18 @@ RULES - STRICT:
             }
         }
         
-        const sourceText = indices.map(idx => allLines[idx].text).join(' ');
-        const beforeContext = beforeLines.length > 0 ? `Context before: "${beforeLines.join(' ')}"` : '';
-        const afterContext = afterLines.length > 0 ? `Context after: "${afterLines.join(' ')}"` : '';
+        // 构建逐行输入
+        const sourceLines = indices.map((idx, i) => `[LINE:${i + 1}] ${allLines[idx].text}`).join('\n');
         
-        const userPrompt = `Translate this Chinese subtitle segment to English:
+        const beforeContext = beforeLines.length > 0 ? `\nContext before: "${beforeLines.join(' ')}"` : '';
+        const afterContext = afterLines.length > 0 ? `\nContext after: "${afterLines.join(' ')}"` : '';
+        
+        const userPrompt = `Translate these Chinese subtitle lines to English:
 
-${sourceText}
+${sourceLines}${beforeContext}${afterContext}
 
-${beforeContext}
-${afterContext}
+Output the English translations for EACH line using [LINE:N] format, one per line. Output ONLY the translations, nothing else.`;
 
-Output ONLY the English translation, nothing else.`;
-
-        const batchLines = indices.map(idx => allLines[idx]);
         let success = false;
         
         for (let attempt = 0; attempt < 4 && !success; attempt++) {
@@ -324,14 +265,25 @@ Output ONLY the English translation, nothing else.`;
                     { role: 'user', content: userPrompt }
                 ]);
                 
-                const translation = cleanTranslation(response);
+                const translations = parseLineByLineTranslations(response, indices.length);
+                const gotCount = Object.keys(translations).length;
                 
-                if (translation && translation.length > 0 && !hasChinese(translation)) {
-                    distributeBySentences(batchLines, translation);
+                if (gotCount >= indices.length * 0.7) {
+                    console.log(`  OK (${gotCount}/${indices.length})`);
                     success = true;
-                    console.log(`  OK`);
+                    
+                    // 分配翻译结果
+                    for (let i = 0; i < indices.length; i++) {
+                        const idx = indices[i];
+                        const lineNum = i + 1;
+                        if (translations[lineNum]) {
+                            allLines[idx].en = translations[lineNum];
+                        } else {
+                            allLines[idx].en = `[翻译失败] ${allLines[idx].text}`;
+                        }
+                    }
                 } else {
-                    console.log(`  Invalid response (${response.length} chars), retry...`);
+                    console.log(`  Only ${gotCount}/${indices.length} lines parsed, retry...`);
                 }
             } catch (e) {
                 console.log(`  Error: ${e.message}, retry...`);
@@ -347,7 +299,6 @@ Output ONLY the English translation, nothing else.`;
             }
         }
         
-        // 保存进度
         const output = allLines.map(l => l.en ? `${l.ts} ${l.en}` : l.ts).join('\n');
         fs.writeFileSync(path.join(dir, 'merged_video_en.txt'), output, 'utf8');
     }
