@@ -1,14 +1,11 @@
 #!/usr/bin/env node
 /**
- * Subtitle Translator - v1.6.0
- * 
- * 改进点 (v20):
- * - 第一轮翻译完成後，自动检测有问题的行（失败 + 时间紧张）
- * - 第二轮只针对有问题的行重新翻译（节省 token、减少误伤）
- * - 重译时根据问题类型使用不同的引导 prompt
- * - 问题分类：
- *   1. [翻译失败] → 中文残留/模型输出异常 → 引导"只输出英文、短句"
- *   2. [⚠️时间]   → 语速过快（WPS>4.5）→ 引导"压缩到安全词数"
+ * Subtitle Translator - v1.6.1
+ *
+ * 改进点 (v21):
+ * - 新增 --out 参数指定输出目录（可选）
+ * - 输出文件名改为 {原文件名_en.txt}（原名 + _en 后缀）
+ * - 支持中文路径，PowerShell 5.x 下用 ; 分隔命令即可
  */
 
 const https = require('https');
@@ -50,7 +47,7 @@ function callMinimax(messages, retryCount = 0) {
             res.on('end', () => {
                 try {
                     const json = JSON.parse(data);
-                    
+
                     if (json.error?.type === 'rate_limit_error' || res.statusCode === 429) {
                         const backoffMs = Math.min(5000 * Math.pow(2, retryCount), 60000);
                         console.log(`  Rate limited, waiting ${backoffMs}ms...`);
@@ -60,7 +57,7 @@ function callMinimax(messages, retryCount = 0) {
                         reject(new Error('Rate limit exceeded'));
                         return;
                     }
-                    
+
                     if (json.error) {
                         const backoffMs = Math.min(5000 * Math.pow(2, retryCount), 30000);
                         if (retryCount < 4) {
@@ -70,7 +67,7 @@ function callMinimax(messages, retryCount = 0) {
                         reject(new Error(json.error.message || JSON.stringify(json.error)));
                         return;
                     }
-                    
+
                     if (json.choices && json.choices[0]) {
                         resolve(json.choices[0].message.content);
                     } else {
@@ -114,7 +111,7 @@ function parseFile(filepath) {
             };
         })
         .filter(s => s);
-    
+
     return lines;
 }
 
@@ -159,12 +156,12 @@ function checkTimeFit(text, duration) {
 function cleanSingleTranslation(text) {
     if (!text) return null;
     text = text.trim();
-    
+
     // 移除 <thinking> 标签
     text = text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '');
     text = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
     text = text.replace(/<think>[\s\S]*?<\/thinking>/gi, '');
-    
+
     // 移除解释性内容
     text = text.replace(/\s*[-–—]\s*["']?(This|This is|This seems|It seems|which means|translate|unclear).*$/gi, '');
     text = text.replace(/\s*\([^)]*(?:translate|unclear|incomplete)[^)]*\)/gi, '');
@@ -173,28 +170,28 @@ function cleanSingleTranslation(text) {
     text = text.replace(/^(the speaker|this segment|the content|key points|let me translate|here'?s? (the )?translation|translation( is)?:?\s*)/gi, '');
     text = text.replace(/\[(?:SENTENCE|TLINE)\s*:\s*\d+\]/gi, '');
     text = text.replace(/^(they (are|were|is) (discussing|talking about|saying)|the (speaker|video|segment) (is )?(discussing|talking about|about)|this (is |is about )?(why|how|what|when|where|who))/gi, '');
-    
+
     text = text.trim();
-    
+
     // 中文残留：提取中文字符前的英文部分（v18 的宽松策略，保留内容）
     if (hasChinese(text)) {
         const engPart = text.replace(/[\u4e00-\u9fff].*$/, '').trim();
         return engPart.length > 2 ? engPart : null;
     }
-    
+
     if (text.length < 2) return null;
-    
+
     const lower = text.toLowerCase();
     if (/^(the user|let me|here is|sure,|okay,|timestamp|context|target|i'?ll (translate|give you)|here is? (the )?(translation|subtitle))/i.test(lower)) {
         return null;
     }
-    
+
     return text;
 }
 
 function parseLineByLineTranslations(response, lineCount) {
     const translations = {};
-    
+
     // 匹配 [LINE:N] translation 格式
     const regex = /\[LINE:\s*(\d+)\]\s*(.+)/gi;
     let match;
@@ -205,7 +202,7 @@ function parseLineByLineTranslations(response, lineCount) {
             translations[idx] = text;
         }
     }
-    
+
     // 如果格式匹配不足 70%，尝试按行分割
     if (Object.keys(translations).length < lineCount * 0.7) {
         const rawLines = response.split('\n').map(l => l.trim()).filter(l => l.length > 0);
@@ -216,7 +213,7 @@ function parseLineByLineTranslations(response, lineCount) {
             }
         }
     }
-    
+
     return translations;
 }
 
@@ -259,13 +256,13 @@ function buildPrompt(lines) {
         const shortHint = l.duration <= 2.0 ? ' (keep very short, ≤8 words)' : '';
         return `[LINE:${i + 1}]${shortHint} ${l.text}`;
     }).join('\n');
-    
+
     const firstIdx = lines[0].idx;
     const lastIdx = lines[lines.length - 1].idx;
-    
+
     let beforeLines = [];
     let afterLines = [];
-    
+
     for (let i = 1; i <= 5; i++) {
         const beforeIdx = firstIdx - i;
         if (beforeIdx >= 0 && !allLines[beforeIdx].isSilence) {
@@ -278,10 +275,10 @@ function buildPrompt(lines) {
             afterLines.push(allLines[afterIdx].text);
         }
     }
-    
+
     const beforeContext = beforeLines.length > 0 ? `\nContext before: "${beforeLines.join(' ')}"` : '';
     const afterContext = afterLines.length > 0 ? `\nContext after: "${afterLines.join(' ')}"` : '';
-    
+
     return `Translate these Chinese subtitle lines to English:
 
 ${sourceLines}${beforeContext}${afterContext}
@@ -297,7 +294,7 @@ function buildRetryPrompt(lines) {
         const shortHint = l.duration <= 2.0 ? ' (keep very short, ≤8 words)' : '';
         return `[LINE:${i + 1}]${shortHint} ${l.text}`;
     }).join('\n');
-    
+
     return `Translate these Chinese subtitle lines to English. CRITICAL RULES:
 1. Output ONLY English words - NO Chinese characters whatsoever
 2. Keep translations short and conversational (3-8 words for ≤2s clips, 3-15 words for longer clips)
@@ -315,7 +312,7 @@ function buildTightPrompt(problemLines) {
         const maxWords = Math.floor(l.duration * MAX_WPS) - 1;  // 安全词数上限
         return `[LINE:${i + 1}] (max ${maxWords} words, ${l.duration.toFixed(1)}s) ${l.text}`;
     }).join('\n');
-    
+
     return `Translate these Chinese subtitle lines to English. Time is very limited - you MUST use no more than the specified word count:
 
 ${sourceLines}
@@ -328,18 +325,40 @@ Rules:
 }
 
 async function main() {
-    const inputFile = process.argv[2];
+    // 解析参数
+    const args = process.argv.slice(2);
+    let inputFile = null;
+    let outputDir = null;
+
+    for (let i = 0; i < args.length; i++) {
+        if (args[i] === '--out' && i + 1 < args.length) {
+            outputDir = args[i + 1];
+            i++;
+        } else if (!args[i].startsWith('--')) {
+            inputFile = args[i];
+        }
+    }
+
     if (!inputFile) {
-        console.log('Usage: node translate.js <input_file>');
+        console.log('Usage: node translate.js <input_file> [--out <output_dir>]');
+        console.log('  output file will be: <input_file_base>_en.txt in the same directory');
+        console.log('  or in <output_dir> if --out is specified');
         process.exit(1);
     }
-    
-    const dir = path.dirname(inputFile);
+
+    // 输出路径：默认到输入文件同目录，文件名加 _en
+    const inputDir = path.dirname(inputFile);
+    const outputBaseName = path.basename(inputFile, path.extname(inputFile)) + '_en.txt';
+    const finalOutputDir = outputDir || inputDir;
+    const outputFile = path.join(finalOutputDir, outputBaseName);
+
     allLines = parseFile(inputFile);
     const silenceCount = allLines.filter(l => l.isSilence).length;
-    
+
+    console.log(`Input:  ${inputFile}`);
+    console.log(`Output: ${outputFile}`);
     console.log(`Parsed: ${allLines.length} lines (${silenceCount} silence)`);
-    
+
     const toTranslate = [];
     for (let i = 0; i < allLines.length; i++) {
         if (!allLines[i].isSilence) {
@@ -347,7 +366,7 @@ async function main() {
         }
     }
     console.log(`To translate: ${toTranslate.length} lines\n`);
-    
+
     const systemPromptBase = `You are a professional subtitle translator for spoken dialogue/dubbing.
 
 RULES - STRICT:
@@ -367,49 +386,49 @@ RULES - STRICT:
     let stats = { ok: 0, tight: 0, failed: 0 };
     const failedIndices = [];  // 收集需要重试的行索引
     const tightIndices = [];   // 收集需要压缩的行索引
-    
+
     // ==================== 第一轮翻译 ====================
     console.log('========== 第一轮翻译 ==========\n');
-    
+
     for (let batchStart = 0; batchStart < toTranslate.length; batchStart += BATCH_SIZE) {
         const batchEnd = Math.min(batchStart + BATCH_SIZE, toTranslate.length);
         const indices = toTranslate.slice(batchStart, batchEnd);
-        
+
         const startLine = indices[0] + 1;
         const endLine = indices[indices.length - 1] + 1;
         console.log(`[Batch ${Math.floor(batchStart / BATCH_SIZE) + 1}] Lines ${startLine}-${endLine} (${indices.length} lines)...`);
-        
+
         const batchLines = indices.map(idx => ({
             idx,
             text: allLines[idx].text,
             duration: allLines[idx].duration,
             ts: allLines[idx].ts
         }));
-        
+
         let success = false;
-        
+
         for (let attempt = 0; attempt < 4 && !success; attempt++) {
             try {
                 const response = await callMinimax([
                     { role: 'system', content: systemPromptBase },
                     { role: 'user', content: buildPrompt(batchLines) }
                 ]);
-                
+
                 const translations = parseLineByLineTranslations(response, indices.length);
                 const validCount = validateTranslations(translations, indices.length);
-                
+
                 if (validCount >= indices.length * 0.8) {
                     console.log(`  OK (${validCount}/${indices.length})`);
                     success = true;
-                    
+
                     fillWithAdjacent(translations, indices.length);
-                    
+
                     for (let i = 0; i < indices.length; i++) {
                         const idx = indices[i];
                         const lineNum = i + 1;
                         const text = translations[lineNum];
                         const dur = allLines[idx].duration;
-                        
+
                         if (text && !text.startsWith('[翻译失败]')) {
                             const fit = checkTimeFit(text, dur);
                             if (!fit.tight) {
@@ -435,10 +454,10 @@ RULES - STRICT:
             } catch (e) {
                 console.log(`  Error: ${e.message}, retry...`);
             }
-            
+
             if (!success) await sleep(2000 * (attempt + 1));
         }
-        
+
         if (!success) {
             console.log(`  FAILED`);
             for (const idx of indices) {
@@ -448,27 +467,27 @@ RULES - STRICT:
                 stats.failed++;
             }
         }
-        
-        writeOutput(dir);
+
+        writeOutput(outputFile);
     }
-    
+
     // ==================== 第二轮：重译失败行 ====================
     if (failedIndices.length > 0) {
         console.log(`\n========== 第二轮：重译失败行 (${failedIndices.length} 行) ==========\n`);
-        
+
         const CHUNK = 10;
         for (let i = 0; i < failedIndices.length; i += CHUNK) {
             const chunk = failedIndices.slice(i, i + CHUNK);
             const lineNums = chunk.map(idx => idx + 1);
             console.log(`  Retrying lines ${lineNums.join(', ')}...`);
-            
+
             const batchLines = chunk.map(idx => ({
                 idx,
                 text: allLines[idx].text,
                 duration: allLines[idx].duration,
                 ts: allLines[idx].ts
             }));
-            
+
             let success = false;
             for (let attempt = 0; attempt < 3 && !success; attempt++) {
                 try {
@@ -476,10 +495,10 @@ RULES - STRICT:
                         { role: 'system', content: systemPromptBase },
                         { role: 'user', content: buildRetryPrompt(batchLines) }
                     ]);
-                    
+
                     const translations = parseLineByLineTranslations(response, chunk.length);
                     success = translations.length > 0;
-                    
+
                     if (success) {
                         for (let j = 0; j < chunk.length; j++) {
                             const idx = chunk[j];
@@ -494,8 +513,7 @@ RULES - STRICT:
                                 } else {
                                     allLines[idx].en = `[⚠️时间] ${text}`;
                                     allLines[idx].status = 'tight';
-                                    // tightIndices 里已经有了 failed 的不要再加
-                                    if (allLines[idx].status !== 'tight') {
+                                    if (!tightIndices.includes(idx)) {
                                         tightIndices.push(idx);
                                     }
                                     stats.ok++;
@@ -510,24 +528,24 @@ RULES - STRICT:
                 }
                 if (!success) await sleep(2000 * (attempt + 1));
             }
-            
-            writeOutput(dir);
+
+            writeOutput(outputFile);
         }
     }
-    
+
     // ==================== 第三轮：重译时间紧张行 ====================
     if (tightIndices.length > 0) {
         console.log(`\n========== 第三轮：重译时间紧张行 (${tightIndices.length} 行) ==========\n`);
-        
+
         // 去重（可能有重复的 tightIndices）
         const uniqueTight = [...new Set(tightIndices)];
-        
+
         const CHUNK = 8;  // 时间紧张的重译每批少一点，更有针对性
         for (let i = 0; i < uniqueTight.length; i += CHUNK) {
             const chunk = uniqueTight.slice(i, i + CHUNK);
             const lineNums = chunk.map(idx => idx + 1);
             console.log(`  Retrying tight lines ${lineNums.join(', ')}...`);
-            
+
             const problemLines = chunk.map(idx => {
                 const maxWords = Math.floor(allLines[idx].duration * MAX_WPS) - 1;
                 return {
@@ -537,7 +555,7 @@ RULES - STRICT:
                     targetWords: Math.max(3, maxWords)
                 };
             });
-            
+
             let success = false;
             for (let attempt = 0; attempt < 3 && !success; attempt++) {
                 try {
@@ -545,12 +563,12 @@ RULES - STRICT:
                         { role: 'system', content: systemPromptBase },
                         { role: 'user', content: buildTightPrompt(problemLines) }
                     ]);
-                    
+
                     const translations = parseLineByLineTranslations(response, chunk.length);
-                    
+
                     if (Object.keys(translations).length >= chunk.length * 0.7) {
                         success = true;
-                        
+
                         for (let j = 0; j < chunk.length; j++) {
                             const idx = chunk[j];
                             const text = translations[j + 1];
@@ -574,18 +592,18 @@ RULES - STRICT:
                 }
                 if (!success) await sleep(2000 * (attempt + 1));
             }
-            
-            writeOutput(dir);
+
+            writeOutput(outputFile);
         }
     }
-    
+
     // ==================== 最终报告 ====================
     console.log(`\n========== 翻译完成 ==========`);
     console.log(`✅ OK (时间合适): ${stats.ok} 行`);
     console.log(`⚠️  时间紧张:     ${stats.tight} 行`);
     console.log(`❌ 翻译失败:      ${stats.failed} 行`);
-    console.log(`输出: ${path.join(dir, 'merged_video_en.txt')}`);
-    
+    console.log(`输出: ${outputFile}`);
+
     if (stats.tight > 0) {
         console.log(`\n⚠️  提示: 时间紧张的行 TTS 配音时语速会偏快，建议人工审核`);
     }
@@ -593,12 +611,12 @@ RULES - STRICT:
 
 let allLines = [];
 
-function writeOutput(dir) {
+function writeOutput(outputFile) {
     const output = allLines.map(l => {
         if (l.isSilence) return l.ts;
         return `${l.ts} ${l.en}`;
     }).join('\n');
-    fs.writeFileSync(path.join(dir, 'merged_video_en.txt'), output, 'utf8');
+    fs.writeFileSync(outputFile, output, 'utf8');
 }
 
 main().catch(console.error);

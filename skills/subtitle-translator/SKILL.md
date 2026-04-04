@@ -1,38 +1,51 @@
+---
+name: subtitle-translator
+description: "将中文字幕文件翻译为英文字幕，逐行翻译并保持时间轴。适用于用户请求翻译字幕文件时。"
+---
+
 # Subtitle Translator Skill
 
-**版本: v1.6.0**
+**版本: v1.6.1**
 
 ## 概述
 
 将中文字幕文件翻译为英文字幕：
 - 逐行翻译，保持每行独立完整
 - 静音段 `[静音 X.Xs]` 保留时间轴，字幕为空
-- 批量翻译，每批 30 行
+- 批量翻译，每批 15 行
+- 输出文件名：`原文件名_en.txt`
 
 ## 文件结构
 
 ```
 subtitle-translator/
-├── SKILL.md              # 本文件 (v1.6.0)
-├── translate.js          # Node.js 核心脚本 (v1.6.0)
+├── SKILL.md              # 本文件 (v1.6.1)
+├── translate.js          # Node.js 核心脚本 (v1.6.1)
 └── subtitle_translator.ps1 # PowerShell 版本
 ```
 
 ## 使用方法
 
 ```bash
-node translate.js "merged_video.txt"
+# 基本用法：输出到输入文件同目录
+node translate.js "字幕文件.txt"
+
+# 指定输出目录
+node translate.js "字幕文件.txt" --out "D:\输出目录"
+
+# 示例（PowerShell 5.x 请用 ; 分隔，不要用 &&）
+cd "C:\Users\zhaoxiuxiu\.openclaw\workspace\skills\subtitle-translator" ; node translate.js "E:\AudioVideo\9 配音\1汪精卫为何被认为说不通的汉奸_fixed-核对.txt"
 ```
 
-输出：`merged_video_en.txt`
+**输出文件**：`原文件名_en.txt`（与输入文件同目录，或 `--out` 指定目录）
 
 ## 核心逻辑
 
 ### 翻译策略
-- 批量翻译：每批 30 行
+- 批量翻译：每批 15 行
 - 上下文：前后各 1 行作为连贯性参考
 - 每行独立翻译成完整句子
-- 索引格式：`[SENTENCE:N]` (1-based，避免 LINE:0 问题)
+- 索索格式：`[LINE:N]` (1-based，避免 LINE:0 问题)
 
 ### API 配置
 - API: `https://api.minimax.chat/v1/chat/completions`
@@ -41,14 +54,20 @@ node translate.js "merged_video.txt"
 - 自动重试: 最多 4 次
 
 ### 输出清洗
-- 移除 `[SENTENCE:N]` 标记残留
-- 检测并标记翻译失败行 `[翻译失败]`
+- 移除 `[LINE:N]` 标记残留
+- 检测并标记翻译失败行 `[❌失败]`
+
+### 三轮翻译机制
+1. **第一轮**：批量翻译所有行
+2. **第二轮**：只重译失败行（中文残留/输出异常）
+3. **第三轮**：只重译时间紧张行（语速 WPS>4.5）
 
 ## 已知限制
 
 1. API 超时可能需要重试
 2. 极少数行可能翻译失败
 3. 上下文有限，仅前后各 1 行
+4. PowerShell 5.x 下命令请用 `;` 分隔，避免 `&&` 的路径解析 bug
 
 ## API Key
 
@@ -56,28 +75,12 @@ node translate.js "merged_video.txt"
 
 ## 版本历史
 
+### v1.6.1
+- **新增 `--out` 参数**：可选指定输出目录
+- **输出命名改为 `{原文件名_en.txt}`**：替换原来固定的 `merged_video_en.txt`
+- 修复 PowerShell 5.x 路径解析问题（命令分隔用 `;` 代替 `&&`）
+
 ### v1.6.0
 - **多轮重译机制**：第一轮翻译 → 检测问题行 → 第二轮只重译失败行 → 第三轮只重译时间紧张行
 - **分类重译 prompt**：失败行用"纯英文、短句"prompt；紧张行用"限制词数"prompt
-- 保留 v19 的 TTS 时间校验（MAX_WPS 4.5）、邻近插值、三类报告
-
-### v1.1.0
-- **TTS 时间校验**：检查翻译是否能在规定时间内读完（以 2.8 WPS 估算）
-- **短窗口短句引导**：≤2s 的字幕窗口 prompt 里引导输出 ≤8 词
-- **中文残留严格检测**：含任何中文中文字符直接标记失败（不提取英文部分）
-- **邻近翻译插值**：失败行使用相邻有效翻译填补
-- **三类状态报告**：✅ OK / ⚠️ 时间紧张 / ❌ 翻译失败
-
-### v1.0.2
-- 翻译更简短、口语化
-- 适合配音/字幕时间限制
-- 使用自然的 spoken English
-
-### v1.0.1
-- 修复输出格式：保留方括号 `[00:00:00.010] --> [00:00:02.210]`
-
-### v1.0.0
-- 初始版本
-- 逐行翻译，每批 30 行
-- SENTENCE:N 索引格式
-- 基本的错误处理和重试机制
+- 保留 TTS 时间校验（MAX_WPS 4.5）、邻近插值、三类报告
