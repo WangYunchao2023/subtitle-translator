@@ -5,7 +5,7 @@ description: "将中文字幕文件翻译为英文字幕，逐行翻译并保持
 
 # Subtitle Translator Skill
 
-**版本: v1.6.1**
+**版本: v1.7.0**
 
 ## 概述
 
@@ -14,30 +14,40 @@ description: "将中文字幕文件翻译为英文字幕，逐行翻译并保持
 - 静音段 `[静音 X.Xs]` 保留时间轴，字幕为空
 - 批量翻译，每批 15 行
 - 输出文件名：`原文件名_en.txt`
+- **自动处理中文路径**：检测到中文路径时自动中转，翻译完成后清理并重命名
 
 ## 文件结构
 
 ```
 subtitle-translator/
-├── SKILL.md              # 本文件 (v1.6.1)
-├── translate.js          # Node.js 核心脚本 (v1.6.1)
+├── SKILL.md              # 本文件 (v1.7.0)
+├── translate.js          # Node.js 核心脚本 (v1.7.0)
 └── subtitle_translator.ps1 # PowerShell 版本
 ```
 
 ## 使用方法
 
 ```bash
-# 基本用法：输出到输入文件同目录
-node translate.js "字幕文件.txt"
+# 基本用法（自动处理中文路径）
+node translate.js "E:\AudioVideo\9 配音\字幕.txt"
 
-# 指定输出目录
-node translate.js "字幕文件.txt" --out "D:\输出目录"
+# 指定输出目录（不走中转）
+node translate.js "字幕.txt" --out "D:\输出目录"
 
-# 示例（PowerShell 5.x 请用 ; 分隔，不要用 &&）
-cd "C:\Users\zhaoxiuxiu\.openclaw\workspace\skills\subtitle-translator" ; node translate.js "E:\AudioVideo\9 配音\1汪精卫为何被认为说不通的汉奸_fixed-核对.txt"
+# PowerShell 5.x 请用 ; 分隔，不要用 &&
+cd "C:\Users\zhaoxiuxiu\.openclaw\workspace\skills\subtitle-translator" ; node translate.js "E:\AudioVideo\9 配音\字幕.txt"
 ```
 
-**输出文件**：`原文件名_en.txt`（与输入文件同目录，或 `--out` 指定目录）
+## 中文路径自动处理流程
+
+当检测到输入路径含中文字符时：
+
+1. 自动复制到 tmp 目录（`subtmp/` 子目录，用唯一时间戳文件名）
+2. 使用 tmp 文件路径执行翻译
+3. 翻译完成后删除 tmp 原文件
+4. 将输出文件重命名回 `原文件名_en.txt`，留在原始文件所在目录
+
+**用户无感知，全程自动完成。**
 
 ## 核心逻辑
 
@@ -74,6 +84,11 @@ cd "C:\Users\zhaoxiuxiu\.openclaw\workspace\skills\subtitle-translator" ; node t
 `sk-cp-z2IHfo1wFCK7NjqnaKd5KobLTERFDqQ7_2s5xeeO91lBaqnFF_GgbvJ3qApmmBz_KEywvT_LYB1lTKBQ641oas7a_suqdE1xM85oECrk-M0b3gsKb7Hr5tM`
 
 ## 版本历史
+
+### v1.7.0
+- **自动化中文路径处理**：检测中文路径 → 自动中转 → 清理 tmp → 重命名输出，全程无感知
+- 修复 v1.6.1 中 `needsRename` 逻辑 bug（ReferenceError）
+- 修复输出文件名逻辑（中转后正确重命名回原始文件名 + _en）
 
 ### v1.6.1
 - **新增 `--out` 参数**：可选指定输出目录
