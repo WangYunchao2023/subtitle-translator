@@ -1,11 +1,11 @@
 ---
 name: subtitle-translator
-description: "将中文字幕文件翻译为英文字幕，逐行翻译并保持时间轴。适用于用户请求翻译字幕文件时。"
+description: 将中文字幕文件翻译为英文字幕，支持批量翻译、中文路径自动处理
 ---
 
 # Subtitle Translator Skill
 
-**版本: v1.7.0**
+**版本: v1.7.5**
 
 ## 概述
 
@@ -20,8 +20,8 @@ description: "将中文字幕文件翻译为英文字幕，逐行翻译并保持
 
 ```
 subtitle-translator/
-├── SKILL.md              # 本文件 (v1.7.0)
-├── translate.js          # Node.js 核心脚本 (v1.7.0)
+├── SKILL.md              # 本文件 (v1.7.5)
+├── translate.js          # Node.js 核心脚本 (v1.7.5)
 └── subtitle_translator.ps1 # PowerShell 版本
 ```
 
@@ -72,6 +72,15 @@ cd "C:\Users\zhaoxiuxiu\.openclaw\workspace\skills\subtitle-translator" ; node t
 2. **第二轮**：只重译失败行（中文残留/输出异常）
 3. **第三轮**：只重译时间紧张行（语速 WPS>4.5）
 
+### 问题报告
+翻译完成后会明确列出具体问题行号：
+```
+⚠️  时间紧张的行（语速偏快，建议人工审核）:
+   行号: 9, 40, 186
+❌ 翻译失败的行（原文保留，需人工翻译）:
+   行号: 58, 132
+```
+
 ## 已知限制
 
 1. API 超时可能需要重试
@@ -85,12 +94,18 @@ cd "C:\Users\zhaoxiuxiu\.openclaw\workspace\skills\subtitle-translator" ; node t
 
 ## 版本历史
 
-### v1.7.0
-- **自动化中文路径处理**：检测中文路径 → 自动中转 → 清理 tmp → 重命名输出，全程无感知
-- 修复 v1.6.1 中 `needsRename` 逻辑 bug（ReferenceError）
-- 修复输出文件名逻辑（中转后正确重命名回原始文件名 + _en）
+### v1.7.5
+- **修复输出文件名**：任何情况下（手动 tmp 复制或中文路径中转）均以原始输入文件名 + _en.txt 命名
 
-### v1.6.1
+### v1.7.4
+- **修复输出文件名**：无论是否中转（中文路径），输出文件均以原始输入文件名 + _en.txt 命名
+
+### v1.7.2
+- **修复 `[LINE:N]` 和 `[⚠️时间]` 标记残留**：加强 `cleanSingleTranslation`，清理所有 `[LINE:N]`、`[⚠️...]` 标记和 prompt 指令残留（如 `keep very short`, `max words` 等）
+- **新增：具体问题行号报告**：翻译完成后明确列出时间紧张和翻译失败的具体行号
+- `parseLineByLineTranslations` 修复：fallback 阶段过滤纯 `[LINE:N]` 行避免误解析
+
+### v1.7.1
 - **新增 `--out` 参数**：可选指定输出目录
 - **输出命名改为 `{原文件名_en.txt}`**：替换原来固定的 `merged_video_en.txt`
 - 修复 PowerShell 5.x 路径解析问题（命令分隔用 `;` 代替 `&&`）

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Subtitle Translator - v1.7.1
+ * Subtitle Translator - v1.7.5
  *
- * 改进点 (v1.7.0 → v1.7.1):
- * - 修复 EXDEV cross-device rename 问题：改用 copyFileSync + unlinkSync
- * - 其他同 v1.7.0
+ * 改进点 (v1.7.4 → v1.7.5):
+ * - 修复输出文件名：任何情况下（手动 tmp 复制或中文路径中转）均以原始输入文件名为输出命名基准：无论是否中转，输出文件均以原始输入文件名 + _en.txt 命名（Unterminated group）
+ * - 重写 cleanSingleTranslation 的 prompt 指令过滤逻辑，用简单字符串比较替代复杂正则
  */
 
 const https = require('https');
@@ -68,19 +68,45 @@ function hasChinese(str) { return /[\u4e00-\u9fff]/.test(str); }
 function countWords(text) { return text.split(/\s+/).filter(w => w.length > 0).length; }
 function checkTimeFit(text, duration) { const w = countWords(text); return { tight: w/duration > MAX_WPS, wps: Math.round(w/duration*100)/100 }; }
 
+function isPromptJunk(text) {
+    // 检查是否是纯 prompt 指令残留（大小写不敏感）
+    const t = text.toLowerCase().trim();
+    const junkPrefixes = [
+        'the user', 'let me', 'here is', 'sure,', 'okay,',
+        'timestamp', 'context', 'target',
+        'i\'ll translate', 'i\'ll give you',
+        'here is the translation', 'here is the subtitle',
+        'translation:', 'subtitle:',
+        'keep very short', 'max words', 'max ',  // "max 5 words" 类
+    ];
+    for (const prefix of junkPrefixes) {
+        if (t.startsWith(prefix)) return true;
+    }
+    // 检查是否只包含 "(keep very short..." 或 "(max N words..." 类
+    if (/^\(\s*(keep very short|max\s*\d*\s*words?)/i.test(t)) return true;
+    return false;
+}
+
 function cleanSingleTranslation(text) {
     if (!text) return null;
     text = text.trim()
-        .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<think>[\s\S]*?<\/thinking>/gi, '')
+        .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/<think>[\s\S]*?<\/thinking>/gi, '')
         .replace(/\s*[-–—]\s*["']?(This|This is|This seems|It seems|which means|translate|unclear).*$/gi, '')
-        .replace(/\s*\([^)]*(?:translate|unclear|incomplete)[^)]*\)/gi, '').replace(/\{\{[^}]*\}\}/g, '').replace(/^["']|["']$/g, '')
+        .replace(/\s*\([^)]*(?:translate|unclear|incomplete)[^)]*\)/gi, '')
+        .replace(/\{\{[^}]*\}\}/g, '')
+        .replace(/^["']|["']$/g, '')
         .replace(/^(the speaker|this segment|the content|key points|let me translate|here'?s? (the )?translation|translation( is)?:?\s*)/gi, '')
-        .replace(/\[(?:SENTENCE|TLINE)\s*:\s*\d+\]/gi, '')
-        .replace(/^(they (are|were|is) (discussing|talking about|saying)|the (speaker|video|segment) (is )?(discussing|talking about|about)|this (is |is about )?(why|how|what|when|where|who))/gi, '').trim();
+        .replace(/^(they (are|were|is) (discussing|talking about|saying)|the (speaker|video|segment) (is )?(discussing|talking about|about)|this (is |is about )?(why|how|what|when|where|who))/gi, '')
+        .trim();
+    // v1.7.3: 清理 [LINE:N] 和 [⚠️...] 标记
+    text = text.replace(/\[LINE:\s*\d+\]/gi, '').trim();
+    text = text.replace(/\[⚠️[^\]]*\]/gi, '').trim();
+    // v1.7.3: 用简单字符串检查替代复杂正则
+    if (isPromptJunk(text)) return null;
     if (hasChinese(text)) { const e = text.replace(/[\u4e00-\u9fff].*$/, '').trim(); return e.length > 2 ? e : null; }
     if (text.length < 2) return null;
-    const l = text.toLowerCase();
-    if (/^(the user|let me|here is|sure,|okay,|timestamp|context|target|i'?ll (translate|give you)|here is? (the )?(translation|subtitle))/i.test(l)) return null;
     return text;
 }
 
@@ -89,7 +115,7 @@ function parseLineByLineTranslations(response, lineCount) {
     const regex = /\[LINE:\s*(\d+)\]\s*(.+)/gi; let match;
     while ((match = regex.exec(response)) !== null) { const idx = parseInt(match[1]); const t = cleanSingleTranslation(match[2]); if (t && idx >= 1 && idx <= lineCount) translations[idx] = t; }
     if (Object.keys(translations).length < lineCount * 0.7) {
-        const raw = response.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+        const raw = response.split('\n').map(l => l.trim()).filter(l => l && !/^\[LINE:\s*\d+\]$/i.test(l));
         for (let i = 0; i < Math.min(raw.length, lineCount); i++) { const c = cleanSingleTranslation(raw[i]); if (c && !translations[i+1]) translations[i+1] = c; }
     }
     return translations;
@@ -103,11 +129,11 @@ function validateTranslations(translations, lineCount) {
 
 function fillWithAdjacent(translations, lineCount) {
     for (let i = 1; i <= lineCount; i++) {
-        if (!translations[i] || hasChinese(translations[i])) {
+        if (!translations[i] || hasChinese(translations[i]) || translations[i].length < 2) {
             let prev = null, next = null;
-            for (let j = i-1; j >= 1; j--) if (translations[j] && !hasChinese(translations[j])) { prev = translations[j]; break; }
-            for (let j = i+1; j <= lineCount; j++) if (translations[j] && !hasChinese(translations[j])) { next = translations[j]; break; }
-            translations[i] = prev || next || `[翻译失败]`;
+            for (let j = i-1; j >= 1; j--) if (translations[j] && !hasChinese(translations[j]) && translations[j].length >= 2) { prev = translations[j]; break; }
+            for (let j = i+1; j <= lineCount; j++) if (translations[j] && !hasChinese(translations[j]) && translations[j].length >= 2) { next = translations[j]; break; }
+            translations[i] = prev || next || null;
         }
     }
 }
@@ -168,6 +194,7 @@ async function main() {
     if (!inputFile) { console.log('Usage: node translate.js <input_file> [--out <output_dir>]'); process.exit(1); }
     if (!fs.existsSync(inputFile)) { console.error(`Error: Input file not found: ${inputFile}`); process.exit(1); }
 
+    const rawInputFile = inputFile;  // raw CLI arg, never modified for output naming
     const originalFile = inputFile;
     const isChinesePath = hasChinesePath(inputFile);
     let tmpFile = null;
@@ -179,7 +206,7 @@ async function main() {
     }
 
     const inputDir = path.dirname(inputFile);
-    const outputBaseName = path.basename(inputFile, path.extname(inputFile)) + '_en.txt';
+    const outputBaseName = path.basename(rawInputFile, path.extname(rawInputFile)) + '_en.txt';
     const finalOutputDir = outputDir || inputDir;
     const outputFile = path.join(finalOutputDir, outputBaseName);
 
@@ -187,10 +214,10 @@ async function main() {
     const silenceCount = allLines.filter(l => l.isSilence).length;
 
     console.log(`Input:  ${isChinesePath ? originalFile : inputFile}`);
-    console.log(`Output: ${isChinesePath ? getOriginalOutputPath(originalFile) : outputFile}`);
+    console.log(`Output: ${getOriginalOutputPath(rawInputFile)}`);
     console.log(`Parsed: ${allLines.length} lines (${silenceCount} silence)`);
 
-    const toTranslate = allLines.filter((_, i) => !allLines[i].isSilence).map((_, i) => i);
+    const toTranslate = allLines.map((item, i) => ({ item, i })).filter(({ item }) => !item.isSilence).map(({ i }) => i);
     console.log(`To translate: ${toTranslate.length} lines\n`);
 
     const systemPromptBase = `You are a professional subtitle translator for spoken dialogue/dubbing.\n\nRULES - STRICT:\n1. Translate Chinese to English - ONLY the translation, nothing else\n2. NEVER output Chinese characters (汪精卫→Wang Jingwei, etc.)\n3. Each translated line MUST be at least 3 words and 10+ characters\n4. Use COLLOQUIAL, NATURAL spoken English - like casual conversation\n5. Omit unnecessary words - if it can be said in 3 words, don't use 8\n6. Time is limited - each subtitle window is only 1-5 seconds\n7. Output format: [LINE:1] English translation of line 1\n   [LINE:2] English translation of line 2\n   ... (one per line)\n8. Output ONLY the translations with [LINE:N] markers, nothing else\n9. Lines marked "(keep very short, ≤8 words)" MUST be 8 words or fewer`;
@@ -294,10 +321,11 @@ async function main() {
     }
 
     let finalOutputFile = outputFile;
-    if (tmpFile && fs.existsSync(tmpFile)) {
+    const usedTmpCopy = (tmpFile && fs.existsSync(tmpFile));
+    if (usedTmpCopy) {
         fs.unlinkSync(tmpFile);
         console.log(`\n[Cleanup] Deleted tmp file: ${tmpFile}`);
-        const renamedFile = getOriginalOutputPath(originalFile);
+        const renamedFile = getOriginalOutputPath(rawInputFile);
         if (fs.existsSync(outputFile)) {
             fs.copyFileSync(outputFile, renamedFile);
             fs.unlinkSync(outputFile);
@@ -306,11 +334,24 @@ async function main() {
         }
     }
 
+    // v1.7.2: 生成具体问题行号列表
+    const failedLines = allLines.map((l, i) => l.status === 'failed' ? i + 1 : null).filter(n => n);
+    const tightLines = allLines.map((l, i) => l.status === 'tight' ? i + 1 : null).filter(n => n);
+
     console.log(`\n========== 翻译完成 ==========`);
     console.log(`✅ OK (时间合适): ${stats.ok} 行`);
     console.log(`⚠️  时间紧张:     ${stats.tight} 行`);
     console.log(`❌ 翻译失败:      ${stats.failed} 行`);
     console.log(`输出: ${finalOutputFile}`);
+
+    if (tightLines.length > 0) {
+        console.log(`\n⚠️  时间紧张的行（语速偏快，建议人工审核）:`);
+        console.log(`   行号: ${tightLines.join(', ')}`);
+    }
+    if (failedLines.length > 0) {
+        console.log(`\n❌ 翻译失败的行（原文保留，需人工翻译）:`);
+        console.log(`   行号: ${failedLines.join(', ')}`);
+    }
     if (stats.tight > 0) console.log(`\n⚠️  提示: 时间紧张的行 TTS 配音时语速会偏快，建议人工审核`);
 }
 
