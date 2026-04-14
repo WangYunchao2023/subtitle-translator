@@ -12,7 +12,12 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 
-const API_KEY = 'sk-cp-z2IHfo1wFCK7NjqnaKd5KobLTERFDqQ7_2s5xeeO91lBaqnFF_GgbvJ3qApmmBz_KEywvT_LYB1lTKBQ641oas7a_suqdE1xM85oECrk-M0b3gsKb7Hr5tM';
+const API_KEY = process.env.MINIMAX_API_KEY;
+if (!API_KEY) {
+    console.error('Error: MINIMAX_API_KEY environment variable is not set.');
+    console.error('Set it with: $env:MINIMAX_API_KEY = "your-api-key"');
+    process.exit(1);
+}
 
 function sleep(ms) {
     return new Promise(r => setTimeout(r, ms));

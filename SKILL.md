@@ -50,9 +50,20 @@ node translate.js "merged_video.txt"
 2. 极少数行可能翻译失败
 3. 上下文有限，仅前后各 1 行
 
-## API Key
+## 环境变量
 
-`sk-cp-z2IHfo1wFCK7NjqnaKd5KobLTERFDqQ7_2s5xeeO91lBaqnFF_GgbvJ3qApmmBz_KEywvT_LYB1lTKBQ641oas7a_suqdE1xM85oECrk-M0b3gsKb7Hr5tM`
+需要设置 `MINIMAX_API_KEY` 环境变量：
+
+```powershell
+# Windows PowerShell
+$env:MINIMAX_API_KEY = "your-api-key"
+
+# Windows CMD
+set MINIMAX_API_KEY=your-api-key
+
+# Linux/macOS
+export MINIMAX_API_KEY=your-api-key
+```
 
 ## 版本历史
 
